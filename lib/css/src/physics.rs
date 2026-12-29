@@ -201,14 +201,11 @@ impl FollowState {
 	/// Gain is seconds²/px; zero deformation at rest or for
 	/// nonfinite/nonpositive limits and nonfinite inputs.
 	pub fn scale(&self, gain: f64, max_fraction: f64) -> DVec2 {
-		if !gain.is_finite() || !max_fraction.is_finite() || max_fraction <= 0.0 {
+		let raw = (self.acceleration.y - self.acceleration.x) * gain;
+		if !raw.is_finite() || !max_fraction.is_finite() || max_fraction <= 0.0 {
 			return DVec2::ONE;
 		}
 		let limit = max_fraction.min(0.15);
-		let raw = (self.acceleration.y - self.acceleration.x) * gain;
-		if !raw.is_finite() {
-			return DVec2::ONE;
-		}
 		let s = raw.clamp(-limit, limit);
 		DVec2::new(1.0 + s, 1.0 - s)
 	}
