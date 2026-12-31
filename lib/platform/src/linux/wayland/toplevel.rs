@@ -55,7 +55,7 @@ use wayland_protocols_wlr::layer_shell::v1::client::{
 };
 
 use super::{
-	Conn, NativeInput, TextInputState,
+	Conn, LayerMoveSync, NativeInput, TextInputState,
 	frame::{self, Frame, Look},
 };
 use crate::{
@@ -319,10 +319,12 @@ impl Layer {
 		role.set_keyboard_interactivity(armed.keyboard);
 	}
 
-	/// Sends the margins that put the surface at its position.
-	fn place(&self) {
+	/// Sends the margins that put the surface at its position, returning the
+	/// margin-aligned origin in compositor space.
+	fn place(&self) -> DVec2 {
 		let (top, left) = margins(self.origin, self.position.get());
 		self.role.set_margin(top, 0, 0, left);
+		DVec2 { x: self.origin.x + f64::from(left), y: self.origin.y + f64::from(top) }
 	}
 
 	/// How the surface takes the keyboard now ([`interactivity`]).
@@ -948,9 +950,7 @@ impl Toplevel {
 		match &self.role {
 			Role::Layer(layer) => {
 				let moved = at.is_some_and(|at| layer.position.replace(at) != at);
-				if moved {
-					layer.place();
-				}
+				let placed = moved.then(|| layer.place());
 				let points = |v: f64| v.round().max(1.0) as u32;
 				let size = size.map(|size| (points(size.w), points(size.h)));
 				let resized = size.is_some_and(|size| layer.size.replace(size) != size);
@@ -959,6 +959,24 @@ impl Toplevel {
 				}
 				if moved || resized {
 					self.commit_shown();
+				}
+				if let Some(origin) = placed
+					&& let Some(mut lc) = self.wl.seat.layer_cursor.get()
+					&& lc.window == win.id
+				{
+					let needs_sync = lc.on_layer_move();
+					self.wl.seat.layer_cursor.set(Some(lc));
+					if needs_sync {
+						self
+							.wl
+							.connection
+							.display()
+							.sync(&self.wl.qh, LayerMoveSync {
+								window: win.id,
+								session: lc.session,
+								origin,
+							});
+					}
 				}
 			},
 			Role::Xdg(xdg) if !win.resizable => {
@@ -1176,6 +1194,41 @@ impl Toplevel {
 			Role::Layer(layer) => Some(layer.position.get()),
 			Role::Xdg(_) => None,
 		}
+	}
+
+	/// Logical bounds of the output holding this layer surface (compositor
+	/// space, points), using the surface's fractional scale when known.
+	pub fn layer_bounds(&self, win: &Win) -> Option<DRect> {
+		let Role::Layer(layer) = &self.role else {
+			return None;
+		};
+		let outputs = self.wl.outputs.borrow();
+		let entered = self.outputs.borrow();
+		let output = entered
+			.first()
+			.and_then(|proxy| outputs.iter().find(|o| &o.proxy == proxy))
+			.or_else(|| {
+				outputs.iter().find(|o| {
+					(f64::from(o.origin.0) - layer.origin.x).abs() < 1.0
+						&& (f64::from(o.origin.1) - layer.origin.y).abs() < 1.0
+				})
+			})
+			.or_else(|| outputs.first())?;
+		let scale = self.scale(win).max(1.0);
+		let (w, h) = if output.rotated {
+			(output.size.1, output.size.0)
+		} else {
+			(output.size.0, output.size.1)
+		};
+		if w <= 0 || h <= 0 {
+			return None;
+		}
+		Some(DRect {
+			x: layer.origin.x,
+			y: layer.origin.y,
+			w: f64::from(w) / scale,
+			h: f64::from(h) / scale,
+		})
 	}
 
 	/// Gives the window the keyboard: a layer surface takes it on demand
@@ -1766,5 +1819,78 @@ mod tests {
 		let v1 = Armed::new(1, (1, 1), (0, 0), true);
 		assert_eq!(v1.layer, None, "set_layer needs version 2");
 		assert_eq!(v1.keyboard, KeyboardInteractivity::Exclusive);
+	}
+
+	#[test]
+	fn layer_cursor_relative_motion_prevents_drag_feedback_loop() {
+		use super::super::LayerCursor;
+
+		let bounds = Some(DRect { x: 0.0, y: 0.0, w: 1200.0, h: 675.0 });
+		let start_origin = DVec2 { x: 500.0, y: 200.0 };
+		let start_local = DVec2 { x: 100.0, y: 100.0 };
+		let mut lc = LayerCursor::begin(7, 1, start_origin, start_local, bounds);
+		assert_eq!(lc.screen, DVec2 { x: 600.0, y: 300.0 });
+
+		// Even if wl_pointer.motion arrives before RelativeMotion on the first
+		// move, anchoring to the press position avoids double-counting.
+		lc.on_motion(DVec2 { x: 110.0, y: 100.0 });
+		assert_eq!(lc.screen, DVec2 { x: 610.0, y: 300.0 });
+		lc.on_relative(DVec2 { x: 10.0, y: 0.0 });
+		assert_eq!(lc.screen, DVec2 { x: 610.0, y: 300.0 });
+		assert!(!lc.on_layer_move(), "relative motion needs no display.sync");
+
+		// Repeated frames while stationary and stale compositor motion from the
+		// old surface origin must not feed the layer move back into the cursor.
+		for _ in 0..10 {
+			lc.on_motion(DVec2 { x: 110.0, y: 100.0 });
+			assert_eq!(lc.screen, DVec2 { x: 610.0, y: 300.0 });
+		}
+
+		// Subsequent physical motion tracks 1:1 regardless of compositor latency.
+		lc.on_relative(DVec2 { x: 5.0, y: -3.0 });
+		assert_eq!(lc.screen, DVec2 { x: 615.0, y: 297.0 });
+		lc.on_motion(DVec2 { x: 115.0, y: 97.0 });
+		assert_eq!(lc.screen, DVec2 { x: 615.0, y: 297.0 });
+
+		// Pushing past a screen border clamps immediately with zero dead-zone
+		// slack when reversing direction.
+		lc.on_relative(DVec2 { x: 1000.0, y: 0.0 });
+		assert_eq!(lc.screen, DVec2 { x: 1200.0, y: 297.0 });
+		lc.on_relative(DVec2 { x: -20.0, y: 0.0 });
+		assert_eq!(lc.screen, DVec2 { x: 1180.0, y: 297.0 });
+
+		// Releasing at the moved origin preserves the surface-local offset.
+		let settled_origin = DVec2 { x: 1080.0, y: 197.0 };
+		assert_eq!(lc.local_at(settled_origin), start_local);
+	}
+
+	#[test]
+	fn layer_cursor_fallback_waits_for_compositor_sync_without_relative_motion() {
+		use super::super::LayerCursor;
+
+		let start_origin = DVec2 { x: 500.0, y: 200.0 };
+		let mut lc = LayerCursor::begin(7, 2, start_origin, DVec2 { x: 100.0, y: 100.0 }, None);
+
+		// First move without relative pointer events asks for a sync.
+		lc.on_motion(DVec2 { x: 110.0, y: 100.0 });
+		assert_eq!(lc.screen, DVec2 { x: 610.0, y: 300.0 });
+		assert!(lc.on_layer_move());
+
+		// While the move to 510 is still in flight on the compositor, another
+		// motion relative to 500 must not add the client's unapplied +10 move.
+		lc.on_motion(DVec2 { x: 115.0, y: 100.0 });
+		assert_eq!(lc.screen, DVec2 { x: 615.0, y: 300.0 });
+
+		// A stale sync callback from an earlier drag session is ignored.
+		lc.on_layer_sync(1, DVec2 { x: 999.0, y: 999.0 });
+		lc.on_motion(DVec2 { x: 115.0, y: 100.0 });
+		assert_eq!(lc.screen, DVec2 { x: 615.0, y: 300.0 });
+
+		// Once the compositor confirms 510, stationary cursor stays at 615,
+		// and subsequent motions relative to 510 resolve accurately.
+		lc.on_layer_sync(2, DVec2 { x: 510.0, y: 200.0 });
+		assert_eq!(lc.screen, DVec2 { x: 615.0, y: 300.0 });
+		lc.on_motion(DVec2 { x: 108.0, y: 100.0 });
+		assert_eq!(lc.screen, DVec2 { x: 618.0, y: 300.0 });
 	}
 }

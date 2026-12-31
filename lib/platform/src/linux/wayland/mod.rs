@@ -124,7 +124,7 @@ use super::{
 	fail,
 	shared::{Axes, Message, Server, Shared},
 };
-use crate::{App, DRect, Display, WindowOptions, app_identity};
+use crate::{App, DRect, DVec2, Display, WindowOptions, app_identity};
 
 /// Largest app icon render handed to the compositor as a toplevel icon
 /// (the 1024 px one would take 4 MiB of shared memory).
@@ -203,6 +203,8 @@ pub struct Output {
 	pub origin:  (i32, i32),
 	/// Current mode size (px).
 	pub size:    (i32, i32),
+	/// Whether the output transform swaps width and height (90°/270°).
+	pub rotated: bool,
 	/// Refresh rate (mHz); 0 when unknown.
 	pub refresh: i32,
 	/// Integer scale.
@@ -268,6 +270,120 @@ impl TextInputState {
 	}
 }
 
+/// Callback data for a `wl_display.sync` sent after moving a layer surface.
+#[derive(Clone, Copy, Debug)]
+pub struct LayerMoveSync {
+	/// Layer window that moved.
+	pub window:  u64,
+	/// Drag press session id, rejecting stale callbacks from an earlier drag.
+	pub session: u32,
+	/// Margin-aligned origin committed to the compositor (compositor points).
+	pub origin:  DVec2,
+}
+
+/// Screen cursor tracked while a focused layer surface is moved by the client.
+///
+/// Wayland exposes no global cursor query, so `cursor_position` normally adds
+/// a layer surface's `origin + pointer_pos`. While the client moves that
+/// surface with `set_margin`, `origin` changes ahead of the compositor's
+/// asynchronous surface-local `wl_pointer.motion` events (and a compositor
+/// need not emit motion when a margin shifts under a stationary pointer),
+/// feeding each move back into the next frame's cursor position.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LayerCursor {
+	/// Focused layer window id.
+	pub window:   u64,
+	/// Monotonic press session id.
+	pub session:  u32,
+	/// Screen cursor when the press began (`origin + pointer_pos`).
+	anchor:       DVec2,
+	/// Current screen-space cursor position (compositor points).
+	pub screen:   DVec2,
+	/// Output logical bounds clamping relative motion at screen edges.
+	bounds:       Option<DRect>,
+	/// Last compositor-confirmed surface origin (fallback without relative
+	/// motion).
+	base_origin:  DVec2,
+	/// Whether `zwp_relative_pointer_v1` has delivered motion during this
+	/// press.
+	pub relative: bool,
+	/// Whether the layer surface moved via `request_geometry` during this
+	/// press.
+	pub moved:    bool,
+}
+
+impl LayerCursor {
+	/// Starts tracking a press on layer window `window` at `origin` with
+	/// surface-local pointer `pos` and optional output `bounds`.
+	pub const fn begin(
+		window: u64,
+		session: u32,
+		origin: DVec2,
+		pos: DVec2,
+		bounds: Option<DRect>,
+	) -> Self {
+		let screen = DVec2 { x: origin.x + pos.x, y: origin.y + pos.y };
+		Self {
+			window,
+			session,
+			anchor: screen,
+			screen,
+			bounds,
+			base_origin: origin,
+			relative: false,
+			moved: false,
+		}
+	}
+
+	/// Applies a surface-independent relative pointer delta, clamped to the
+	/// output's logical bounds so pushing past a screen edge does not drift
+	/// the surface off-screen or build dead-zone slack.
+	pub fn on_relative(&mut self, delta: DVec2) {
+		if !self.relative {
+			// Re-anchor from the press point so an earlier wl_pointer.motion in
+			// the same frame is never double-counted.
+			self.screen = self.anchor;
+			self.relative = true;
+		}
+		let next = self.screen + delta;
+		self.screen = match self.bounds {
+			Some(bounds) => {
+				next.clamp(bounds.origin(), DVec2 { x: bounds.right(), y: bounds.bottom() })
+			},
+			None => next,
+		};
+	}
+
+	/// Applies a surface-local `wl_pointer.motion` position when relative
+	/// pointer events are not driving this press.
+	pub fn on_motion(&mut self, pos: DVec2) {
+		if !self.relative {
+			self.screen = self.base_origin + pos;
+		}
+	}
+
+	/// Notes that the client moved the layer surface; returns whether a
+	/// `wl_display.sync` should advance the fallback origin.
+	pub const fn on_layer_move(&mut self) -> bool {
+		self.moved = true;
+		!self.relative
+	}
+
+	/// Advances the fallback origin once the compositor has processed a
+	/// committed margin update (leaving `screen` intact while stationary).
+	pub const fn on_layer_sync(&mut self, session: u32, origin: DVec2) {
+		if self.session == session && !self.relative {
+			self.base_origin = origin;
+		}
+	}
+
+	/// Surface-local position matching `screen` after the layer settled at
+	/// `current_origin`.
+	pub fn local_at(self, current_origin: DVec2) -> DVec2 {
+		self.screen - current_origin
+	}
+}
+
 /// The seat's devices and the state of their protocols.
 #[derive(Default)]
 pub struct Seat {
@@ -303,6 +419,10 @@ pub struct Seat {
 	pub relative:     RefCell<Option<ZwpRelativePointerV1>>,
 	/// The pointer's lock, while a window holds it.
 	pub lock:         RefCell<Option<ZwpLockedPointerV1>>,
+	/// Screen cursor tracked while a button is held on a layer surface.
+	pub layer_cursor: Cell<Option<LayerCursor>>,
+	/// Counter for [`LayerCursor::session`].
+	layer_session:    Cell<u32>,
 	/// Serial of the pointer's `enter` (cursor changes need it).
 	pub enter_serial: Cell<u32>,
 	/// Serial of the latest key press or button press (clipboard,
@@ -347,6 +467,17 @@ impl Seat {
 		let mut state = self.text_state.get();
 		state.note_commit();
 		self.text_state.set(state);
+	}
+
+	/// Begins tracking the screen cursor across a press on layer window
+	/// `window` at `origin` with surface-local pointer `pos` and optional
+	/// output `bounds`.
+	pub fn begin_layer_cursor(&self, window: u64, origin: DVec2, pos: DVec2, bounds: Option<DRect>) {
+		let session = self.layer_session.get().wrapping_add(1);
+		self.layer_session.set(session);
+		self
+			.layer_cursor
+			.set(Some(LayerCursor::begin(window, session, origin, pos, bounds)));
 	}
 }
 
@@ -447,6 +578,7 @@ impl Conn {
 			proxy,
 			origin: (0, 0),
 			size: (0, 0),
+			rotated: false,
 			refresh: 0,
 			scale: 1,
 		});

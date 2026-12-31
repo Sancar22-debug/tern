@@ -105,7 +105,7 @@ use wayland_protocols_wlr::layer_shell::v1::client::{
 	zwlr_layer_surface_v1::{self, ZwlrLayerSurfaceV1},
 };
 
-use super::{Conn, TextInputState, frame::StripOf};
+use super::{Conn, LayerMoveSync, TextInputState, frame::StripOf, toplevel::Toplevel};
 #[cfg(feature = "webview")]
 use crate::linux::{
 	shared::Touch,
@@ -336,7 +336,18 @@ impl Dispatch<WlOutput, u32> for State {
 				return;
 			};
 			match event {
-				wl_output::Event::Geometry { x, y, .. } => entry.origin = (x, y),
+				wl_output::Event::Geometry { x, y, transform, .. } => {
+					entry.origin = (x, y);
+					entry.rotated = matches!(
+						transform,
+						WEnum::Value(
+							wl_output::Transform::_90
+								| wl_output::Transform::_270
+								| wl_output::Transform::Flipped90
+								| wl_output::Transform::Flipped270
+						)
+					);
+				},
 				wl_output::Event::Mode { flags, width, height, refresh } => {
 					if let WEnum::Value(flags) = flags
 						&& flags.contains(wl_output::Mode::Current)
@@ -441,6 +452,25 @@ impl Dispatch<WlCallback, u64> for State {
 			&& let Some(toplevel) = win.wayland()
 		{
 			toplevel.frame_done();
+		}
+	}
+}
+
+impl Dispatch<WlCallback, LayerMoveSync> for State {
+	fn event(
+		state: &mut Self,
+		_: &WlCallback,
+		event: wl_callback::Event,
+		sync: &LayerMoveSync,
+		_: &Connection,
+		_: &QueueHandle<Self>,
+	) {
+		if let wl_callback::Event::Done { .. } = event
+			&& let Some(mut lc) = state.wl.seat.layer_cursor.get()
+			&& lc.window == sync.window
+		{
+			lc.on_layer_sync(sync.session, sync.origin);
+			state.wl.seat.layer_cursor.set(Some(lc));
 		}
 	}
 }
@@ -622,6 +652,7 @@ impl Dispatch<WlSeat, ()> for State {
 				if let Some(pointer) = seat.pointer.borrow_mut().take() {
 					pointer.release();
 				}
+				seat.layer_cursor.set(None);
 				state.shared.seat.pointer_focus.set(None);
 			}
 		}
@@ -703,6 +734,7 @@ impl Dispatch<WlPointer, ()> for State {
 					return;
 				};
 				wl_seat.enter_serial.set(serial);
+				wl_seat.layer_cursor.set(None);
 				seat.pointer_focus.set(Some(win.id));
 				toplevel.set_strip(strip);
 				let pos = toplevel.content_pos(DVec2 { x: surface_x, y: surface_y });
@@ -710,6 +742,7 @@ impl Dispatch<WlPointer, ()> for State {
 			},
 			wl_pointer::Event::Leave { .. } => {
 				wl_seat.take_axes();
+				wl_seat.layer_cursor.set(None);
 				seat.buttons.set(0);
 				if let Some(win) = state.pointer_window() {
 					seat.pointer_focus.set(None);
@@ -729,7 +762,14 @@ impl Dispatch<WlPointer, ()> for State {
 					if win.webviews.pointing() {
 						win.webviews.pointer_motion(&win, pos);
 					} else if let Some(toplevel) = win.wayland() {
-						win.pointer_motion(toplevel.content_pos(pos));
+						let content = toplevel.content_pos(pos);
+						if let Some(mut lc) = wl_seat.layer_cursor.get()
+							&& lc.window == win.id
+						{
+							lc.on_motion(content);
+							wl_seat.layer_cursor.set(Some(lc));
+						}
+						win.pointer_motion(content);
 					}
 				}
 			},
@@ -744,6 +784,27 @@ impl Dispatch<WlPointer, ()> for State {
 						win.webviews.pointer_button(&win, button, pressed);
 					} else {
 						win.pointer_button(button, pressed);
+						if pressed {
+							if seat.buttons.get() != 0
+								&& wl_seat.layer_cursor.get().is_none()
+								&& let Some(toplevel) = win.wayland()
+								&& let Some(origin) = toplevel.screen_origin()
+							{
+								wl_seat.begin_layer_cursor(
+									win.id,
+									origin,
+									seat.pointer_pos.get(),
+									toplevel.layer_bounds(&win),
+								);
+							}
+						} else if seat.buttons.get() == 0
+							&& let Some(lc) = wl_seat.layer_cursor.take()
+							&& lc.moved
+							&& lc.window == win.id
+							&& let Some(origin) = win.wayland().and_then(Toplevel::screen_origin)
+						{
+							seat.pointer_pos.set(lc.local_at(origin));
+						}
 					}
 				}
 			},
@@ -1115,14 +1176,20 @@ impl Dispatch<ZwpRelativePointerV1, ()> for State {
 		_: &Connection,
 		_: &QueueHandle<Self>,
 	) {
-		// Only while locked: otherwise the pointer's own motion counts.
-		if state.wl.seat.lock.borrow().is_none() {
-			return;
-		}
 		if let zwp_relative_pointer_v1::Event::RelativeMotion { dx, dy, .. } = event
 			&& let Some(win) = state.pointer_window()
 		{
-			win.pointer_delta(dx, dy);
+			if state.wl.seat.lock.borrow().is_some() {
+				win.pointer_delta(dx, dy);
+			} else if let Some(mut lc) = state.wl.seat.layer_cursor.get()
+				&& lc.window == win.id
+			{
+				lc.on_relative(DVec2 { x: dx, y: dy });
+				state.wl.seat.layer_cursor.set(Some(lc));
+				if lc.moved {
+					win.request_frame();
+				}
+			}
 		}
 	}
 }

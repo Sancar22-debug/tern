@@ -13,6 +13,10 @@ versions (`src/changelog.rs`).
 
 ## Unreleased
 
+### Fixed
+
+- Dragging Clawdi on Linux (Wayland) no longer accelerates away from the pointer
+
 ## 1.0.8
 
 ### Breaking Changes
