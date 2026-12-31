@@ -98,6 +98,10 @@ use wayland_protocols::{
 			xdg_toplevel_icon_manager_v1::XdgToplevelIconManagerV1,
 			xdg_toplevel_icon_v1::XdgToplevelIconV1,
 		},
+		xdg_output::zv1::client::{
+			zxdg_output_manager_v1::ZxdgOutputManagerV1,
+			zxdg_output_v1::{self, ZxdgOutputV1},
+		},
 	},
 };
 use wayland_protocols_wlr::layer_shell::v1::client::{
@@ -182,6 +186,7 @@ delegate_noop!(State: WpAlphaModifierV1);
 #[cfg(feature = "webview")]
 delegate_noop!(State: WpAlphaModifierSurfaceV1);
 delegate_noop!(State: ZwlrLayerShellV1);
+delegate_noop!(State: ZxdgOutputManagerV1);
 
 #[cfg(feature = "webview")]
 impl Dispatch<WlSurface, WebSurface> for State {
@@ -296,6 +301,9 @@ impl Dispatch<WlRegistry, GlobalListContents> for State {
 				if let Some(at) = outputs.iter().position(|o| o.name == name) {
 					let output = outputs.remove(at);
 					tracing::debug!(remaining = outputs.len(), "display removed");
+					if let Some(xdg) = output.xdg {
+						xdg.destroy();
+					}
 					if output.proxy.version() >= 3 {
 						output.proxy.release();
 					}
@@ -366,6 +374,38 @@ impl Dispatch<WlOutput, u32> for State {
 			}
 		}
 		// An output changed its scale: the windows re-evaluate theirs.
+		for win in state.shared.all_windows() {
+			win.notify_resize();
+		}
+	}
+}
+
+impl Dispatch<ZxdgOutputV1, u32> for State {
+	fn event(
+		state: &mut Self,
+		_: &ZxdgOutputV1,
+		event: zxdg_output_v1::Event,
+		&name: &u32,
+		_: &Connection,
+		_: &QueueHandle<Self>,
+	) {
+		{
+			let mut outputs = state.wl.outputs.borrow_mut();
+			let Some(entry) = outputs.iter_mut().find(|o| o.name == name) else {
+				return;
+			};
+			match event {
+				zxdg_output_v1::Event::LogicalPosition { x, y } => {
+					entry.logical_origin = Some((x, y));
+				},
+				zxdg_output_v1::Event::LogicalSize { width, height } => {
+					entry.logical_size = (width > 0 && height > 0).then_some((width, height));
+					tracing::debug!(width, height, "logical output size changed");
+				},
+				zxdg_output_v1::Event::Done => {},
+				_ => return,
+			}
+		}
 		for win in state.shared.all_windows() {
 			win.notify_resize();
 		}
@@ -794,7 +834,7 @@ impl Dispatch<WlPointer, ()> for State {
 									win.id,
 									origin,
 									seat.pointer_pos.get(),
-									toplevel.layer_bounds(&win),
+									state.wl.screen_bounds(),
 								);
 							}
 						} else if seat.buttons.get() == 0
