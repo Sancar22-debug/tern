@@ -85,6 +85,7 @@ use self::{
 };
 pub(crate) use self::{
 	cascade::{departs_undeclared, undeclared_style, zoom_lengths},
+	conditions::QueryFlips,
 	groups::group_mask,
 	inline::typed_declaration,
 	sheet::{SheetKeyframes, confinement_allows},
@@ -384,6 +385,32 @@ impl MatchSig {
 			.iter()
 			.filter_map(|(name, value)| Some((*name, value_hash(&value.text()?))))
 			.collect()
+	}
+
+	/// Whether element `node` changed since its last match in a feature some
+	/// selector tests.
+	fn outdated(&self, doc: &Document, node: NodeId) -> bool {
+		let n = &doc.nodes[node];
+		let deps = &doc.styles.deps;
+		let classes = |a: &[Atom], b: &[Atom]| {
+			a.iter()
+				.any(|class| !b.contains(class) && deps.tests_class(*class))
+		};
+		classes(&n.classes, &self.classes)
+			|| classes(&self.classes, &n.classes)
+			|| STATES.into_iter().any(|flag| {
+				self.state.contains(flag) != n.element_state.contains(flag) && deps.tests_state(n, flag)
+			})
+			|| n.attrs.iter().any(|(name, value)| {
+				deps.tests_attr(doc, node, *name)
+					&& value
+						.text()
+						.is_some_and(|value| !self.attrs.contains(&(*name, value_hash(&value))))
+			})
+			|| self.attrs.iter().any(|(name, _)| {
+				deps.tests_attr(doc, node, *name)
+					&& n.attr(*name).is_none_or(|value| value.text().is_none())
+			})
 	}
 
 	/// Pushes onto `out` the subjects of the descendant invalidation sets
@@ -825,6 +852,9 @@ pub struct Styles {
 	sheet_reader: Option<sheet::SheetReader>,
 	/// What selectors test, for invalidation.
 	deps: AncestorDeps,
+	/// A sheet with `:has()` rules was removed or replaced; rebuild `deps` and
+	/// the selector-level flags from the remaining sheets before the next walk.
+	deps_stale: bool,
 	/// The elements by what `deps` finds its subjects with.
 	elements: ElementIndex,
 	/// Longhands some rule sets to `inherit` explicitly (a compiled sheet's
@@ -910,6 +940,7 @@ impl Default for Styles {
 			component_sheets: HashSet::default(),
 			sheet_reader: None,
 			deps: AncestorDeps::default(),
+			deps_stale: false,
 			elements: ElementIndex::default(),
 			explicit_inherit: Cell::new([0; WORDS]),
 			uses_position: false,
@@ -1038,8 +1069,10 @@ impl Styles {
 	/// Drops every sheet named `name`, its rules from the index and the
 	/// `@keyframes` it introduced; returns how many sheets went.
 	///
-	/// Accumulated flags (`explicit_inherit`, `uses_position`, `deps`) are
-	/// left set: a restyle does extra work, never the wrong work.
+	/// Selector invalidation tables (`deps`, `uses_position`, `uses_siblings`,
+	/// `uses_containers`) are rebuilt lazily before the next walk when a
+	/// removed rule uses `:has()`; other accumulated flags (`explicit_inherit`,
+	/// `declared`) stay conservatively set.
 	fn remove_sheets(&mut self, name: &str) -> usize {
 		let removed: Vec<SheetRecord> = self.sheets.extract_if(.., |s| &*s.name == name).collect();
 		self.forget(&removed);
@@ -1085,9 +1118,52 @@ impl Styles {
 			}
 		}
 		self.index.remove_rules(&rules);
+		if rules.iter().any(|rule| {
+			rule
+				.selectors
+				.iter()
+				.any(matching::CompiledSelector::uses_has)
+				|| rule
+					.conditions
+					.as_deref()
+					.is_some_and(conditions::Conditions::uses_has)
+		}) {
+			self.deps_stale = true;
+		}
 		if removed.iter().any(|s| !s.layers.is_empty()) {
 			sheet::order_layers(self);
 		}
+	}
+
+	/// Rebuilds selector invalidation dependencies from the remaining sheets
+	/// after a sheet with `:has()` rules was removed or replaced.
+	pub(super) fn ensure_deps(&mut self) {
+		if !self.deps_stale {
+			return;
+		}
+		self.deps_stale = false;
+		// The remaining sheets test nothing the old tables did not.
+		let grown = self.deps.grown;
+		self.deps = self.deps.cleared_for_rebuild();
+		self.uses_position = false;
+		self.uses_siblings = false;
+		self.uses_containers = false;
+		let sheets = std::mem::take(&mut self.sheets);
+		let mut host = None;
+		let mut seen_groups = HashSet::default();
+		for sheet in &sheets {
+			for rule in &sheet.rules {
+				conditions::record_rule_deps(
+					self,
+					&rule.selectors,
+					rule.conditions.as_ref(),
+					&mut host,
+					&mut seen_groups,
+				);
+			}
+		}
+		self.sheets = sheets;
+		self.deps.grown = grown;
 	}
 }
 
@@ -1568,6 +1644,14 @@ pub(crate) fn extension_hook<R>(doc: &mut Document, hook: impl FnOnce(&mut Docum
 	reason = "`shared_viewport` caches `doc.viewport`; the names differ on purpose"
 )]
 fn begin_walk(doc: &mut Document, full: bool) -> Walk {
+	let styles = &mut doc.styles;
+	styles
+		.elements
+		.sync(&mut doc.nodes, styles.deps.tested_attrs());
+	let grown = std::mem::take(&mut styles.deps.grown);
+	if !full {
+		catch_up(doc, grown);
+	}
 	// Longhands registered since the last restyle: styles computed from now
 	// on start from groups that hold them ([`groups`]).
 	let initial = initial_style();
@@ -1591,19 +1675,49 @@ fn begin_walk(doc: &mut Document, full: bool) -> Walk {
 		walk.forget_viewport_shared();
 		walk.shared_viewport = doc.viewport;
 	}
-	let styles = &mut doc.styles;
-	styles
-		.elements
-		.sync(&mut doc.nodes, styles.deps.tested_attrs());
-	walk.bloom.ensure(styles.deps.bloom_values);
+	walk.bloom.ensure(doc.styles.deps.bloom_values);
 	walk.subjects.clear();
 	walk.subject_classes = 0;
 	walk
 }
 
+/// Brings what the elements last matched with up to date in the features
+/// selectors began to test (`grown`) without a full restyle: the next change
+/// of one is told by comparing with it.
+fn catch_up(doc: &mut Document, grown: matching::Grown) {
+	if grown.siblings {
+		// As if never hashed: the next change among them counts for all.
+		for (_, n) in doc.nodes.iter_mut() {
+			if let Some(cache) = n.style.cache.held_mut() {
+				cache.place = 0;
+				cache.prev = 0;
+				cache.siblings = 0;
+			}
+		}
+	}
+	if grown.any {
+		let outdated: Vec<NodeId> = doc
+			.nodes
+			.iter()
+			.filter(|(id, n)| {
+				n.style.styled
+					&& n.pseudo.is_none()
+					&& !n.is_text()
+					&& !n.dirty.contains(Dirty::STYLE)
+					&& n.style.cache.sig.outdated(doc, *id)
+			})
+			.map(|(id, _)| id)
+			.collect();
+		for node in outdated {
+			doc.mark_own_style(node);
+		}
+	}
+}
+
 fn restyle_for(doc: &mut Document, resolve: Option<NodeId>) {
 	sync_length_fonts(doc);
 	flush_has_changes(doc);
+	doc.styles.ensure_deps();
 	let previous_demand = std::mem::replace(&mut doc.styles.demand_resolution, resolve.is_some());
 	doc.styles.dirty = false;
 	let walking = std::mem::replace(&mut doc.styles.walking, true);
@@ -3648,7 +3762,7 @@ fn reach_subjects(doc: &mut Document, node: NodeId, subjects: usize, walk: &mut 
 		return;
 	}
 	let mut finder = std::mem::take(&mut walk.finder);
-	finder.begin();
+	finder.begin(node);
 	let mut kept = subjects;
 	for at in subjects..walk.subjects.len() {
 		if !walk.subjects[at].find(doc, node, &mut finder) {
@@ -5297,6 +5411,11 @@ pub fn text_style(style: &ComputedStyle) -> text::TextStyle {
 			Some(Keyword::Lowercase) => text::TextTransform::Lowercase,
 			Some(Keyword::Capitalize) => text::TextTransform::Capitalize,
 			_ => text::TextTransform::None,
+		},
+		hidden: match style.keyword(Property::StencilHiddenText) {
+			Some(Keyword::Mark) => text::HiddenText::Mark,
+			Some(Keyword::MarkAll) => text::HiddenText::MarkAll,
+			_ => text::HiddenText::Normal,
 		},
 		nowrap: matches!(white_space(style), text::WhiteSpace::NoWrap | text::WhiteSpace::Pre),
 		emoji: match style.keyword(Property::FontVariantEmoji) {

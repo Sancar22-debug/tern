@@ -69,7 +69,7 @@ mod files;
 pub(super) mod git;
 pub(crate) mod host;
 mod hosts;
-mod keyboard;
+pub(crate) mod keyboard;
 mod keywords;
 mod lenses;
 mod notebooks;
@@ -360,18 +360,19 @@ impl kit::Page for Page {
 /// and whether it offers Live Activity.
 #[derive(PartialEq)]
 pub struct Shape {
-	hosts:     Rc<[HostSnapshot]>,
-	attached:  bool,
-	dark_slot: bool,
-	widgets:   bool,
-	git:       Option<git::Key>,
-	plugins:   (u64, u64),
-	tasks:     u64,
-	agents:    u64,
-	remote:    Option<remote::RowsKey>,
-	host:      Option<crate::session::hosts::HostId>,
-	push:      (Option<String>, bool),
-	samples:   Option<(u32, prompt::Look)>,
+	hosts:              Rc<[HostSnapshot]>,
+	attached:           bool,
+	dark_slot:          bool,
+	widgets:            bool,
+	app_icon_supported: bool,
+	git:                Option<git::Key>,
+	plugins:            (u64, u64),
+	tasks:              u64,
+	agents:             u64,
+	remote:             Option<remote::RowsKey>,
+	host:               Option<crate::session::hosts::HostId>,
+	push:               (Option<String>, bool),
+	samples:            Option<(u32, prompt::Look)>,
 }
 
 /// Snapshot of a host entry stored in [`TernPrefsModel`].
@@ -459,6 +460,8 @@ pub struct TernPrefsModel {
 	pub(super) dark_slot: bool,
 	/// Whether the window has a widget bar.
 	pub(super) has_widget_bar: bool,
+	/// Whether the host supports runtime app icon switching.
+	pub(super) app_icon_supported: bool,
 	/// Active GPU adapter info, once reported.
 	pub(super) gpu: Option<stencil_ui::gfx::GpuInfo>,
 	/// Whether renderer changed since startup.
@@ -510,6 +513,9 @@ pub struct TernPrefsModel {
 	/// Agent discovery revision for rebuild key.
 	#[cfg(desktop)]
 	pub(super) agents_rev: u64,
+	/// Local microphone and speaker choices for Live voice.
+	#[cfg(desktop)]
+	voice: agents::VoiceDevices,
 	/// Which of the secrets the pages edit are saved.
 	#[cfg(desktop)]
 	pub(super) secrets: secret::Statuses,
@@ -689,8 +695,6 @@ pub struct Prefs {
 	/// The secrets the pages edit.
 	#[cfg(desktop)]
 	secrets:          secret::Secrets,
-	/// Stable suggest callback for [`PrefsPolicy`].
-	suggest:          Option<Rc<dyn Fn(&str, &str) -> Vec<String>>>,
 }
 
 /// Reports a finished Plugins › Install… and applies a finished secret read,
@@ -716,6 +720,7 @@ fn discrete(settings: &Settings) -> Settings {
 		font_family_bold: String::new(),
 		font_family_italic: String::new(),
 		font_family_bold_italic: String::new(),
+		stun_servers: settings.stun_servers.as_ref().map(|_| Vec::new()),
 		code_font: String::new(),
 		ui_font: String::new(),
 		program_icons: std::collections::BTreeMap::new(),
@@ -727,6 +732,10 @@ fn discrete(settings: &Settings) -> Settings {
 		park_pile_size: 0.0,
 		git: git::discrete(&settings.git),
 		lsp: files::discrete_lsp(&settings.lsp),
+		file_tree: crate::settings::FileTreeSettings {
+			exclude: Vec::new(),
+			..settings.file_tree.clone()
+		},
 		sqlite: databases::discrete(&settings.sqlite),
 		disasm: disasm::discrete(&settings.disasm),
 		notebook: notebooks::discrete(&settings.notebook),
@@ -912,6 +921,9 @@ impl PrefsModel for TernPrefsModel {
 			let plugins = old.plugins != next.plugins
 				|| old.plugins_disabled != next.plugins_disabled
 				|| old.plugin_grants != next.plugin_grants;
+			let predictions = old.files.edit_predictions != next.files.edit_predictions
+				|| old.files.edit_prediction_endpoint != next.files.edit_prediction_endpoint
+				|| old.files.edit_prediction_model != next.files.edit_prediction_model;
 			let delay =
 				|s: &Settings| matches!(s.files.auto_save, crate::settings::AutoSave::AfterDelay(_));
 			#[cfg(desktop)]
@@ -928,6 +940,7 @@ impl PrefsModel for TernPrefsModel {
 				|| old.files.math_input != next.files.math_input
 				|| old.hibernate.enabled != next.hibernate.enabled
 				|| old.renderer != next.renderer
+				|| old.stun_servers.is_some() != next.stun_servers.is_some()
 				|| old.tabs != next.tabs;
 			let old_chrome = old.window_chrome();
 			let new_chrome = next.window_chrome();
@@ -940,6 +953,9 @@ impl PrefsModel for TernPrefsModel {
 			if plugins {
 				app.session.reload_plugins();
 				crate::plugins::reload(app);
+			}
+			if predictions {
+				super::file::predict::settings_changed(app);
 			}
 			// Keyboard rows read the live keymap, not just the edited preset.
 			if rebuild {
@@ -967,6 +983,7 @@ impl PrefsModel for TernPrefsModel {
 			attached: self.attached,
 			dark_slot: self.dark_slot,
 			widgets: self.has_widget_bar,
+			app_icon_supported: self.app_icon_supported,
 			git,
 			plugins,
 			tasks,
@@ -1023,6 +1040,10 @@ impl PrefsModel for TernPrefsModel {
 
 	fn showing(&mut self, doc: &mut Document, page: Page) {
 		self.host = None;
+		#[cfg(desktop)]
+		if page != Page::Agents {
+			self.voice.leave();
+		}
 		if page == Page::Appearance {
 			// Each visit starts on the wanted appearance's looks.
 			self.theme_slot = None;
@@ -1060,7 +1081,7 @@ impl PrefsModel for TernPrefsModel {
 	}
 
 	fn suggest(&mut self, label: &str, value: &str) -> Vec<String> {
-		phone::suggest(label, value)
+		phone::suggest(label, value, self.remote_host.is_none())
 	}
 
 	fn feel(&mut self, doc: &mut Document, feel: kit::Feel) {
@@ -1069,6 +1090,8 @@ impl PrefsModel for TernPrefsModel {
 
 	fn closed(&mut self, doc: &mut Document) {
 		self.peek = Peek::default();
+		#[cfg(desktop)]
+		self.voice.leave();
 		sync_look_values(doc, self.prefs(), self.phone, false, false);
 		self.host = None;
 		let was_preview = self.preview.take().is_some();
@@ -1203,6 +1226,7 @@ fn sync_from_app(app: &mut Tern, force_git: bool) {
 	m.phone_client = super::phone::client(app);
 	m.dark_slot = app.dark_slot();
 	m.has_widget_bar = super::widgets::has_bar(app);
+	m.app_icon_supported = app.system.app_icon_supported();
 	m.gpu = app.prefs.gpu.clone();
 	#[cfg(desktop)]
 	{
@@ -1300,6 +1324,13 @@ fn settings_changed(doc: &mut Document, root: NodeId) {
 	}
 }
 
+/// Updates the mounted App icon picker's model and checked tile to `style`
+/// without saving (called when an asynchronous platform switch is rejected).
+#[cfg(native)]
+pub(crate) fn sync_app_icon(app: &mut Tern, style: crate::settings::AppIconStyle) {
+	appearance::sync_app_icon(&mut app.ui, app.prefs.kit, style);
+}
+
 /// Whether the sheet shows.
 pub fn is_open(app: &Tern) -> bool {
 	app.prefs.kit.is_open(&app.ui)
@@ -1339,7 +1370,6 @@ pub fn open(app: &mut Tern, page: Option<Page>) {
 		String::new()
 	};
 	sync_from_app(app, page == Some(Page::Git));
-	let suggest = app.prefs.suggest.clone();
 	let wide = if !stacked {
 		roomy(app, zoom::factor(app))
 	} else {
@@ -1350,7 +1380,6 @@ pub fn open(app: &mut Tern, page: Option<Page>) {
 		exit_label: exit.clone(),
 		stacked,
 		wide,
-		suggest,
 		host_syncs_query: true,
 	});
 	if stacked {
@@ -1502,8 +1531,6 @@ pub fn mount(app: &mut Tern) {
 	let scrim = dim(&mut app.ui, stage, false);
 	app.ui
 		.attach_component_sheets(scrim, "tn-pf-scrim", [&PREFS]);
-	let suggest: Rc<dyn Fn(&str, &str) -> Vec<String>> = Rc::new(phone::suggest);
-	app.prefs.suggest = Some(Rc::clone(&suggest));
 	let model_rc = Rc::clone(&app.prefs.model);
 	let kit = kit::Prefs::mount_model(
 		&mut app.ui,
@@ -1528,7 +1555,6 @@ pub fn mount(app: &mut Tern) {
 		exit_label:       String::new(),
 		stacked:          false,
 		wide:             false,
-		suggest:          Some(suggest),
 		host_syncs_query: true,
 	});
 	app.ui
@@ -1657,13 +1683,11 @@ pub fn stage_resized(app: &mut Tern) {
 	if kit.wide(&app.ui) != wide {
 		kit::set_wide(&mut app.ui, kit, wide);
 		let exit_label = String::new();
-		let suggest = app.prefs.suggest.clone();
 		app.ui.provide(kit.root(), PrefsPolicy {
 			title: Some(stencil_i18n::tr!("prefs.mod.settings")),
 			exit_label,
 			stacked: false,
 			wide,
-			suggest,
 			host_syncs_query: true,
 		});
 		app.render();
@@ -1704,6 +1728,13 @@ fn dim(doc: &mut Document, stage: NodeId, on: bool) -> NodeId {
 pub(in crate::view) fn install(app: &mut Tern) {
 	let owner = app.prefs.kit.root();
 	reactive::install::<Prefs>(&mut app.ui, owner, ());
+	// Both the page and the popup can clip the focused path picker's rows.
+	#[cfg(desktop)]
+	app.ui.on_capture(owner, EventKind::Scroll, |doc, _| {
+		if let Some(input) = doc.focused() {
+			super::git::pathpick::refresh_thumbnails(doc, input);
+		}
+	});
 	// The long-press theme preview opens a kit menu outside the sheet.
 	let _ = app
 		.ui
@@ -1765,17 +1796,20 @@ fn present(app: &mut Tern) {
 	} else {
 		String::new()
 	};
-	let suggest = app.prefs.suggest.clone();
 	app.ui.provide(kit.root(), PrefsPolicy {
 		title: Some(stencil_i18n::tr!("prefs.mod.settings")),
 		exit_label,
 		stacked,
 		wide,
-		suggest,
 		host_syncs_query: true,
 	});
 	sync_look(&mut app.ui, kit);
 	kit::sync(&mut app.ui, kit);
+	#[cfg(desktop)]
+	if open && !kit.query(&app.ui).is_empty() {
+		// Search builds every page before filtering, then reuses those rows.
+		app.prefs.model.borrow_mut().voice.search(&mut app.ui, kit);
+	}
 	if let Some((scroll, top)) = rescroll {
 		app.ui.scroll_to(scroll, 0.0, top, ScrollBehavior::Instant);
 		let focused = app
